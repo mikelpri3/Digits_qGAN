@@ -18,6 +18,7 @@ cuda-bindings==13.5.0
 cuda-pathfinder==1.9.1
 cuda-toolkit==13.2.2
 cycler==0.12.1
+DateTime==6.0
 debugpy==1.8.22
 defusedxml==0.7.1
 dill==0.4.1
@@ -99,6 +100,7 @@ Pygments==2.21.0
 pyparsing==3.3.3
 python-dateutil==4.0.0
 python-json-logger==4.2.0
+pytz==2026.6
 PyYAML==6.0.4
 pyzmq==27.3.0
 qiskit==2.6.3
@@ -135,3 +137,4 @@ wcwidth==0.9.6
 webcolors==25.10.0
 webencodings==0.6.1
 websocket-client==1.9.2
+zope.interface==8.7
