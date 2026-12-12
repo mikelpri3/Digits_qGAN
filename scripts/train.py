@@ -1,0 +1,1 @@
+# Function for training (for any type) reading .yaml
