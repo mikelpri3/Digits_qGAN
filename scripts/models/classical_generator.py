@@ -106,7 +106,7 @@ class ClassicalPatchGenerator(nn.Module):
             in_features = hidden_dim
 
         layers.append(nn.Linear(in_features, output_dim))
-        layers.append(nn.Sigmoid())  # Outputs in [0, 1] matching normalized dataset
+        layers.append(nn.Tanh())  # Outputs in [-1, 1] matching normalized dataset
         return nn.Sequential(*layers)
 
     @staticmethod

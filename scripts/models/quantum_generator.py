@@ -115,11 +115,24 @@ class QuantumPatchGenerator(nn.Module):
             else:
                 qc.rz(param, qubit)
 
-        # 2. Locality-Preserving Variational Ansatz on the 2x2 qubit grid:
-        #    q0 (top-left)    -- q1 (top-right)
-        #    |                   |
-        #    q2 (bottom-left) -- q3 (bottom-right)
+        # 2. Locality-Preserving Variational Ansatz on the 2x2 qubit grid
         nearest_neighbor_edges = [(0, 1), (1, 3), (3, 2), (2, 0)]
+        if self.entanglement in ("2d_grid", "ring"):
+            entangling_edges = nearest_neighbor_edges
+        elif self.entanglement == "full":
+            entangling_edges = [
+                (i, j)
+                for i in range(self.num_qubits)
+                for j in range(i + 1, self.num_qubits)
+            ]
+        elif self.entanglement == "none":
+            entangling_edges = []
+        else:
+            raise ValueError(
+                f"Unsupported entanglement '{self.entanglement}'. "
+                "Use '2d_grid', 'ring', 'full', or 'none'."
+            )
+
         num_weight_params = (self.num_layers + 1) * self.num_qubits * 2
         weight_params = ParameterVector("theta", num_weight_params)
         w_idx = 0
@@ -130,37 +143,15 @@ class QuantumPatchGenerator(nn.Module):
                 qc.rz(weight_params[w_idx + 1], q)
                 w_idx += 2
 
-            if self.entanglement in ("2d_grid", "ring"):
-                entangling_edges = nearest_neighbor_edges
-            elif self.entanglement == "full":
-                entangling_edges = [
-                (i, j)
-                for i in range(self.num_qubits)
-                for j in range(i + 1, self.num_qubits)
-                ]
-            elif self.entanglement == "none":
-                entangling_edges = []
-            else:
-                raise ValueError(
-                    f"Unsupported entanglement '{self.entanglement}'. "
-                    "Use '2d_grid', 'ring', 'full', or 'none'."
-                )
-
-            for _ in range(self.num_layers):
-                for q in range(self.num_qubits):
-                    qc.ry(weight_params[w_idx], q)
-                    qc.rz(weight_params[w_idx + 1], q)
-                    w_idx += 2
-
-                for q_a, q_b in entangling_edges:
-                    if self.entangling_gate == "cx":
-                        qc.cx(q_a, q_b)
-                    elif self.entangling_gate == "cz":
-                        qc.cz(q_a, q_b)
-                    else:
-                        raise ValueError(
-                            f"Unsupported entangling_gate '{self.entangling_gate}'. Use 'cx' or 'cz'."
-                        )
+            for q_a, q_b in entangling_edges:
+                if self.entangling_gate == "cx":
+                    qc.cx(q_a, q_b)
+                elif self.entangling_gate == "cz":
+                    qc.cz(q_a, q_b)
+                else:
+                    raise ValueError(
+                        f"Unsupported entangling_gate '{self.entangling_gate}'. Use 'cx' or 'cz'."
+                    )
 
         # Final single-qubit rotation layer so all entangling gates affect Pauli-Z readouts
         for q in range(self.num_qubits):
@@ -244,7 +235,7 @@ class QuantumPatchGenerator(nn.Module):
 
             z_exp = self.shared_sub_generator(flat_input)
             # Map Pauli-Z expectation values from [-1, 1] to [0, 1]
-            patches = ((z_exp + 1.0) * 0.5).view(
+            patches = z_exp.view(
                 batch_size, self.num_patches, self.patch_size, self.patch_size
             )
         else:

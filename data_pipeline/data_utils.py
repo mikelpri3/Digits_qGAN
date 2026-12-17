@@ -28,7 +28,7 @@ def load_digits_dataset(classes=None, normalize=True):
 
     if normalize:
         # Original load_digits pixel values are in the range [0, 16]
-        images = images / 16.0
+        images = (images / 8.0) - 1.0  # Normalize to [-1, 1]
 
     if classes is not None:
         if isinstance(classes, int):
