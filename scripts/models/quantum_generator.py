@@ -18,7 +18,6 @@ class QuantumPatchGenerator(nn.Module):
     Uses 4-qubit angle-encoded sub-circuits (1 qubit per pixel in each 2x2 patch)
     with single-qubit Pauli-Z expectation readouts, reassembled into an 8x8 image.
     """
-
     def __init__(
         self,
         latent_dim=4,
@@ -32,7 +31,10 @@ class QuantumPatchGenerator(nn.Module):
         num_classes=2,
         class_embed_dim=2,
         estimator=None,
+        default_precision=0.0,   
+        pass_manager=None,       
     ):
+
         super().__init__()
 
         if patch_size != 2:

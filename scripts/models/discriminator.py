@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 from classical_generator import create_experiment_folder, count_parameters
-
+from scripts.models.classical_generator import count_parameters
 import torch
 import torch.nn as nn
 

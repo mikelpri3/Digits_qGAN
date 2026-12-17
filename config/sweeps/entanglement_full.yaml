@@ -1,0 +1,4 @@
+base_config: "config/quantum_gen.yaml"
+experiment_prefix: "sweep_entanglement"
+sweep:
+  "model.entanglement": ["none", "2d_grid", "full"]

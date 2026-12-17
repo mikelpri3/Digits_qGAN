@@ -1,0 +1,9 @@
+base_config: "config/quantum_gen.yaml"
+experiment_prefix: "sweep_noise"
+overrides:
+  backend.type: "aer_noisy"
+  backend.shots: 1024
+  model.default_precision: 0.03125   # ~1/sqrt(1024) o usar shots en Aer
+sweep:
+  "backend.noise.two_qubit_depolarizing": [0.0, 0.005, 0.01, 0.02, 0.05]
+  "backend.noise.readout_error": [0.0, 0.01, 0.02, 0.05]

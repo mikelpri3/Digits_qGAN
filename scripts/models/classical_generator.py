@@ -1,6 +1,6 @@
 from datetime import datetime
 from pathlib import Path
-
+import yaml
 import torch
 import torch.nn as nn
 
@@ -230,6 +230,19 @@ def create_experiment_folder(base_path, name, timestamp_format="%d%m%Y_%H%M"):
     folder_path = Path(base_path) / folder_name
     folder_path.mkdir(parents=True, exist_ok=True)
     return folder_path
+
+def load_config(config_path):
+    """Loads a YAML configuration file and returns it as a dictionary."""
+    with open(config_path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def save_config(config, folder_path, filename="config.yaml"):
+    """Saves a configuration dictionary as a YAML file inside folder_path."""
+    out_path = Path(folder_path) / filename
+    with open(out_path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(config, f, sort_keys=False)
+    return out_path
 
 # Standalone test block
 if __name__ == "__main__":

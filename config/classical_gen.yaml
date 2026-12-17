@@ -1,0 +1,27 @@
+experiment_name: "baseline_ind"
+
+dataset:
+  classes: [0]          # Change from [0, 1] to Fase 3
+  normalize: true
+
+model:
+  latent_dim: 4
+  patch_size: 2
+  grid_shape: [4, 4]
+  hidden_dims: [2]      
+  activation: "leaky_relu"
+  weight_sharing: false
+  conditional: false
+  num_classes: 2
+  class_embed_dim: 2
+
+optimizer:
+  lr: 0.0002
+  betas: [0.5, 0.999]
+
+training:
+  epochs: 200
+  batch_size: 16
+  seed: 42
+  discriminator_config: "config/discriminator.yaml"
+  save_every: 20

@@ -1,0 +1,4 @@
+base_config: "config/quantum_gen.yaml"
+experiment_prefix: "sweep_depth"
+sweep:
+  "model.num_layers": [1, 2, 3]

@@ -1,0 +1,37 @@
+experiment_name: "qgan_2d_grid"
+
+dataset:
+  classes: [0]
+  normalize: true
+
+model:
+  latent_dim: 4
+  patch_size: 2
+  grid_shape: [4, 4]
+  num_layers: 2
+  entanglement: "2d_grid"   # Options: "none", "2d_grid", "ring", "full"
+  entangling_gate: "cx"     # "cx" or "cz"
+  weight_sharing: false
+  conditional: false
+  num_classes: 2
+  class_embed_dim: 2
+  default_precision: 0.0    # 0.0 = no noise
+
+backend:
+  type: "statevector"       # "statevector" | "aer_noisy"
+  shots: null
+  noise:
+    two_qubit_depolarizing: 0.0
+    readout_error: 0.0
+
+optimizer:
+  type: "adam"              # "adam" | "spsa"
+  lr: 0.005
+  betas: [0.5, 0.999]
+
+training:
+  epochs: 100
+  batch_size: 8
+  seed: 42
+  discriminator_config: "config/discriminator.yaml"
+  save_every: 10
