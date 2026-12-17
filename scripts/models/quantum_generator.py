@@ -52,6 +52,8 @@ class QuantumPatchGenerator(nn.Module):
         self.num_classes = num_classes
         self.class_embed_dim = class_embed_dim
         self.num_patches = self.grid_shape[0] * self.grid_shape[1]
+        self.default_precision = default_precision
+        self.pass_manager = pass_manager
 
         self.config = {
             "latent_dim": self.latent_dim,
@@ -80,7 +82,7 @@ class QuantumPatchGenerator(nn.Module):
             coords = self._build_patch_coordinates(self.grid_shape)
             self.register_buffer("patch_coords", coords)
             total_input_dim = self.latent_dim + cond_dim + 2
-            qnn, circuit = self._build_patch_qnn(total_input_dim, estimator)
+            qnn, circuit = self._build_patch_qnn(total_input_dim, estimator, pass_manager)
             self.shared_sub_generator = TorchConnector(qnn)
             self.sample_circuit = circuit
         else:
@@ -88,7 +90,7 @@ class QuantumPatchGenerator(nn.Module):
             sub_generators = []
             sample_circuit = None
             for _ in range(self.num_patches):
-                qnn, circuit = self._build_patch_qnn(total_input_dim, estimator)
+                qnn, circuit = self._build_patch_qnn(total_input_dim, estimator, pass_manager)
                 sub_generators.append(TorchConnector(qnn))
                 if sample_circuit is None:
                     sample_circuit = circuit
@@ -129,7 +131,28 @@ class QuantumPatchGenerator(nn.Module):
                 w_idx += 2
 
             if self.entanglement in ("2d_grid", "ring"):
-                for q_a, q_b in nearest_neighbor_edges:
+                entangling_edges = nearest_neighbor_edges
+            elif self.entanglement == "full":
+                entangling_edges = [
+                (i, j)
+                for i in range(self.num_qubits)
+                for j in range(i + 1, self.num_qubits)
+                ]
+            elif self.entanglement == "none":
+                entangling_edges = []
+            else:
+                raise ValueError(
+                    f"Unsupported entanglement '{self.entanglement}'. "
+                    "Use '2d_grid', 'ring', 'full', or 'none'."
+                )
+
+            for _ in range(self.num_layers):
+                for q in range(self.num_qubits):
+                    qc.ry(weight_params[w_idx], q)
+                    qc.rz(weight_params[w_idx + 1], q)
+                    w_idx += 2
+
+                for q_a, q_b in entangling_edges:
                     if self.entangling_gate == "cx":
                         qc.cx(q_a, q_b)
                     elif self.entangling_gate == "cz":
@@ -138,10 +161,6 @@ class QuantumPatchGenerator(nn.Module):
                         raise ValueError(
                             f"Unsupported entangling_gate '{self.entangling_gate}'. Use 'cx' or 'cz'."
                         )
-            elif self.entanglement != "none":
-                raise ValueError(
-                    f"Unsupported entanglement '{self.entanglement}'. Use '2d_grid' or 'none'."
-                )
 
         # Final single-qubit rotation layer so all entangling gates affect Pauli-Z readouts
         for q in range(self.num_qubits):
@@ -151,11 +170,10 @@ class QuantumPatchGenerator(nn.Module):
 
         return qc, list(input_params), list(weight_params)
 
-    def _build_patch_qnn(self, input_dim, estimator):
+    def _build_patch_qnn(self, input_dim, estimator, pass_manager=None):
         """Wraps the 4-qubit circuit into an EstimatorQNN with per-qubit Pauli-Z observables."""
         qc, input_params, weight_params = self._build_patch_circuit(input_dim)
 
-        # Qiskit orders Pauli strings right-to-left: q0 is rightmost ('IIIZ')
         observables = [
             SparsePauliOp.from_list(
                 [("I" * (self.num_qubits - 1 - q) + "Z" + "I" * q, 1.0)]
@@ -170,6 +188,8 @@ class QuantumPatchGenerator(nn.Module):
             input_params=input_params,
             weight_params=weight_params,
             input_gradients=True,
+            default_precision=self.default_precision,
+            pass_manager=pass_manager,
         )
         return qnn, qc
 
@@ -240,6 +260,37 @@ class QuantumPatchGenerator(nn.Module):
         images = reassemble_patches(patches, grid_shape=self.grid_shape)
         return images.unsqueeze(1)
 
+def build_estimator_from_config(backend_cfg):
+    """Creates a Qiskit Estimator primitive from a YAML 'backend' section."""
+    if not backend_cfg or backend_cfg.get("type", "statevector") == "statevector":
+        return StatevectorEstimator()
+
+    backend_type = backend_cfg["type"]
+    if backend_type == "aer_noisy":
+        from qiskit_aer.noise import NoiseModel, ReadoutError, depolarizing_error
+        from qiskit_aer.primitives import EstimatorV2 as AerEstimator
+
+        noise_cfg = backend_cfg.get("noise", {})
+        p2 = float(noise_cfg.get("two_qubit_depolarizing", 0.0))
+        p_ro = float(noise_cfg.get("readout_error", 0.0))
+
+        noise_model = NoiseModel()
+        if p2 > 0.0:
+            noise_model.add_all_qubit_quantum_error(
+                depolarizing_error(p2, 2), ["cx", "cz"]
+            )
+        if p_ro > 0.0:
+            ro_err = ReadoutError([[1.0 - p_ro, p_ro], [p_ro, 1.0 - p_ro]])
+            noise_model.add_all_qubit_readout_error(ro_err)
+
+        options = {"backend_options": {"noise_model": noise_model}}
+        shots = backend_cfg.get("shots")
+        if shots is not None:
+            options["default_precision"] = 1.0 / np.sqrt(shots)
+
+        return AerEstimator(options=options)
+
+    raise ValueError(f"Unsupported backend type '{backend_type}'.")
 
 def create_quantum_generator(
     latent_dim=4,
@@ -253,11 +304,9 @@ def create_quantum_generator(
     num_classes=2,
     class_embed_dim=2,
     estimator=None,
+    default_precision=0.0,
+    pass_manager=None,
 ):
-    """
-    Factory function that builds and returns a QuantumPatchGenerator
-    configured with the given parameters.
-    """
     return QuantumPatchGenerator(
         latent_dim=latent_dim,
         patch_size=patch_size,
@@ -270,4 +319,6 @@ def create_quantum_generator(
         num_classes=num_classes,
         class_embed_dim=class_embed_dim,
         estimator=estimator,
+        default_precision=default_precision,
+        pass_manager=pass_manager,
     )

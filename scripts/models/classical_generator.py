@@ -53,6 +53,7 @@ class ClassicalPatchGenerator(nn.Module):
         self.conditional = conditional
         self.num_classes = num_classes
         self.class_embed_dim = class_embed_dim
+        
 
         self.num_patches = self.grid_shape[0] * self.grid_shape[1]
         self.patch_pixels = self.patch_size * self.patch_size
