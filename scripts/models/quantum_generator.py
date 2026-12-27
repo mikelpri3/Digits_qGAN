@@ -242,9 +242,8 @@ class QuantumPatchGenerator(nn.Module):
             patch_list = []
             for sub_gen in self.sub_generators:
                 z_exp = sub_gen(cond_input)
-                patch_pixels = (z_exp + 1.0) * 0.5
                 patch_list.append(
-                    patch_pixels.view(batch_size, self.patch_size, self.patch_size)
+                    z_exp.view(batch_size, self.patch_size, self.patch_size)
                 )
             patches = torch.stack(patch_list, dim=1)
 
