@@ -81,7 +81,7 @@ def plot_random_images(dataset, digit_class=None, num_images=8, seed=None):
     axes = np.atleast_1d(axes).ravel()
 
     for ax, idx in zip(axes, selected_indices):
-        ax.imshow(images[idx], cmap="gray", vmin=0.0, vmax=1.0)
+        ax.imshow(images[idx], cmap="gray", vmin=-1.0, vmax=1.0)
         ax.set_title(f"Class: {labels[idx]}", pad=6)
         ax.axis("off")
 

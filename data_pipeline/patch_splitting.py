@@ -95,7 +95,7 @@ def plot_patches_by_id(patch_dataset, image_id):
     axes = np.atleast_1d(axes).ravel()
 
     for ax, patch, pos in zip(axes, patches, positions):
-        ax.imshow(patch, cmap="gray", vmin=0.0, vmax=1.0)
+        ax.imshow(patch, cmap="gray", vmin=-1.0, vmax=1.0)
         ax.set_title(f"Pos: {pos}", pad=5)
         ax.axis("off")
 
