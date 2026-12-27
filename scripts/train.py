@@ -75,7 +75,7 @@ def _save_sample_grid(generator, fixed_z, fixed_labels, save_path, epoch):
 
     for idx, ax in enumerate(axes):
         if idx < n_imgs:
-            ax.imshow(fake_imgs[idx], cmap="gray", vmin=0.0, vmax=1.0)
+            ax.imshow(fake_imgs[idx], cmap="gray", vmin=-1.0, vmax=1.0)
             if fixed_labels is not None:
                 ax.set_title(f"c={int(fixed_labels[idx])}", fontsize=8, pad=2)
         ax.axis("off")
