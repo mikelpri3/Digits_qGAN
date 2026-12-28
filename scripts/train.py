@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import time
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -327,9 +328,11 @@ def train_quantum_gan(
     # 3. Models (Estimator built from YAML backend section)
     estimator = build_estimator_from_config(q_cfg.get("backend"))
     q_gen = create_quantum_generator(**q_cfg["model"], estimator=estimator)
+    qg_device = device if getattr(q_gen, "supports_gpu", False) else torch.device("cpu")
+    q_gen = q_gen.to(qg_device)
     disc = create_discriminator(**d_cfg["model"]).to(device)
 
-    print(f"[Quantum GAN] Experiment dir: {exp_dir} | D device: {device} | QG device: cpu")
+    print(f"[Quantum GAN] Experiment dir: {exp_dir} | D device: {device} | QG device: {qg_device}")
     print(f"Generator params: {count_parameters(q_gen)} | Discriminator params: {count_parameters(disc)}")
 
     # 4. Loss & Optimizers
@@ -360,16 +363,21 @@ def train_quantum_gan(
     g_cond = q_cfg["model"].get("conditional", False)
     d_cond = d_cfg["model"].get("conditional", False)
     fixed_z, fixed_labels = _build_fixed_inputs(
-        16, latent_dim, g_cond, unique_classes, device=torch.device("cpu")
+        16, latent_dim, g_cond, unique_classes, device=qg_device
     )
 
     history = {"d_loss": [], "g_loss": [], "d_real_score": [], "d_fake_score": []}
     epochs = train_cfg["epochs"]
     save_every = train_cfg.get("save_every", 10)
     spsa_step = 0
+    train_start_time = time.perf_counter()
+
+    g_steps = int(train_cfg.get("g_steps", 1))
+    real_label_val = float(train_cfg.get("real_label_smooth", 1.0))
 
     # 5. Adversarial Training Loop
     for epoch in range(1, epochs + 1):
+        epoch_start_time = time.perf_counter()
         q_gen.train()
         disc.train()
 
@@ -377,7 +385,8 @@ def train_quantum_gan(
         epoch_real_score, epoch_fake_score = 0.0, 0.0
         num_batches = len(dataloader)
 
-        for real_imgs, batch_labels in dataloader:
+        for batch_idx, (real_imgs, batch_labels) in enumerate(dataloader, start=1):
+            batch_start_time = time.perf_counter()
             bs = real_imgs.size(0)
             real_imgs = real_imgs.to(device)
             g_labels = batch_labels if g_cond else None
@@ -391,7 +400,7 @@ def train_quantum_gan(
             real_preds = disc(real_imgs, labels=d_labels)
             loss_real = criterion(real_preds, real_targets)
 
-            z = torch.randn(bs, latent_dim)  # CPU for TorchConnector
+            z = torch.randn(bs, latent_dim, device=qg_device)
             with torch.no_grad():
                 fake_imgs = q_gen(z, labels=g_labels).to(device)
             fake_preds = disc(fake_imgs, labels=d_labels)
@@ -402,47 +411,64 @@ def train_quantum_gan(
             opt_d.step()
 
             # --- Step B: Update Quantum Generator ---
-            z = torch.randn(bs, latent_dim)
-            if g_opt_type == "adam":
-                opt_g.zero_grad()
-                gen_imgs = q_gen(z, labels=g_labels).to(device)
-                gen_preds = disc(gen_imgs, labels=d_labels)
-                g_loss_val = criterion(gen_preds, real_targets)
-                g_loss_val.backward()
-                opt_g.step()
-                g_loss_scalar = g_loss_val.item()
-            else:
-                g_loss_scalar = _spsa_generator_step(
-                    q_gen=q_gen,
-                    discriminator=disc,
-                    criterion=criterion,
-                    z=z,
-                    g_labels=g_labels,
-                    d_labels=d_labels,
-                    real_targets=real_targets,
-                    device=device,
-                    step_idx=spsa_step,
-                    lr=g_opt_cfg["lr"],
-                    c_init=g_opt_cfg.get("spsa_c", 0.1),
-                    A=g_opt_cfg.get("spsa_A", 10.0),
-                )
-                spsa_step += 1
+            g_loss_batch = 0.0
+            for _ in range(g_steps):
+                z = torch.randn(bs, latent_dim, device=qg_device)
+                if g_opt_type == "adam":
+                    opt_g.zero_grad()
+                    gen_imgs = q_gen(z, labels=g_labels).to(device)
+                    gen_preds = disc(gen_imgs, labels=d_labels)
+                    g_loss_val = criterion(gen_preds, real_targets)
+                    g_loss_val.backward()
+                    opt_g.step()
+                    g_loss_batch += g_loss_val.item()
+                else:
+                    g_loss_batch += _spsa_generator_step(
+                        q_gen=q_gen,
+                        discriminator=disc,
+                        criterion=criterion,
+                        z=z,
+                        g_labels=g_labels,
+                        d_labels=d_labels,
+                        real_targets=real_targets,
+                        device=device,
+                        step_idx=spsa_step,
+                        lr=g_opt_cfg["lr"],
+                        c_init=g_opt_cfg.get("spsa_c", 0.1),
+                        A=g_opt_cfg.get("spsa_A", 10.0),
+                    )
+                    spsa_step += 1
 
             epoch_d_loss += d_loss.item()
-            epoch_g_loss += g_loss_scalar
+            epoch_g_loss += g_loss_batch / g_steps
             epoch_real_score += real_preds.mean().item()
             epoch_fake_score += fake_preds.mean().item()
+
+            batch_elapsed = time.perf_counter() - batch_start_time
+            if epoch == 1 and (batch_idx == 1 or batch_idx % 3 == 0 or batch_idx == num_batches):
+                est_epoch = (time.perf_counter() - epoch_start_time) / batch_idx * num_batches
+                print(
+                    f"  [Epoch 1 | Batch {batch_idx:02d}/{num_batches:02d}] "
+                    f"batch: {batch_elapsed:.2f}s | est. epoch: {est_epoch:.1f}s "
+                    f"(~{est_epoch * epochs / 60:.1f} min total)"
+                )
 
         history["d_loss"].append(epoch_d_loss / num_batches)
         history["g_loss"].append(epoch_g_loss / num_batches)
         history["d_real_score"].append(epoch_real_score / num_batches)
         history["d_fake_score"].append(epoch_fake_score / num_batches)
 
+        epoch_elapsed = time.perf_counter() - epoch_start_time
+        total_elapsed = time.perf_counter() - train_start_time
+
         if epoch == 1 or epoch % save_every == 0 or epoch == epochs:
+            avg_epoch_time = total_elapsed / epoch
+            eta_seconds = avg_epoch_time * (epochs - epoch)
             print(
                 f"Epoch [{epoch:03d}/{epochs:03d}] | "
                 f"D_loss: {history['d_loss'][-1]:.4f} | G_loss: {history['g_loss'][-1]:.4f} | "
-                f"D(real): {history['d_real_score'][-1]:.3f} | D(fake): {history['d_fake_score'][-1]:.3f}"
+                f"D(real): {history['d_real_score'][-1]:.3f} | D(fake): {history['d_fake_score'][-1]:.3f} | "
+                f"Time: {epoch_elapsed:.1f}s | Elapsed: {total_elapsed / 60:.1f}m | ETA: {eta_seconds / 60:.1f}m"
             )
             _save_sample_grid(
                 q_gen, fixed_z, fixed_labels, samples_dir / f"epoch_{epoch:03d}.png", epoch
@@ -451,6 +477,9 @@ def train_quantum_gan(
 
     _save_checkpoint(q_gen, disc, exp_dir, tag="final")
     _save_history(history, exp_dir)
+
+    total_time = time.perf_counter() - train_start_time
+    print(f"[Quantum GAN] Training finished in {total_time:.1f}s ({total_time / 60:.2f} min).")
 
     return {
         "exp_dir": exp_dir,

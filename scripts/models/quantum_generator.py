@@ -18,6 +18,7 @@ class QuantumPatchGenerator(nn.Module):
     Uses 4-qubit angle-encoded sub-circuits (1 qubit per pixel in each 2x2 patch)
     with single-qubit Pauli-Z expectation readouts, reassembled into an 8x8 image.
     """
+
     def __init__(
         self,
         latent_dim=4,
@@ -30,11 +31,11 @@ class QuantumPatchGenerator(nn.Module):
         conditional=False,
         num_classes=2,
         class_embed_dim=2,
+        learnable_input_scale=False,
         estimator=None,
-        default_precision=0.0,   
-        pass_manager=None,       
+        default_precision=0.0,
+        pass_manager=None,
     ):
-
         super().__init__()
 
         if patch_size != 2:
@@ -51,6 +52,7 @@ class QuantumPatchGenerator(nn.Module):
         self.conditional = conditional
         self.num_classes = num_classes
         self.class_embed_dim = class_embed_dim
+        self.learnable_input_scale = learnable_input_scale
         self.num_patches = self.grid_shape[0] * self.grid_shape[1]
         self.default_precision = default_precision
         self.pass_manager = pass_manager
@@ -66,6 +68,7 @@ class QuantumPatchGenerator(nn.Module):
             "conditional": self.conditional,
             "num_classes": self.num_classes,
             "class_embed_dim": self.class_embed_dim,
+            "learnable_input_scale": self.learnable_input_scale,
         }
 
         if estimator is None:
@@ -77,6 +80,16 @@ class QuantumPatchGenerator(nn.Module):
         else:
             self.class_embedding = None
             cond_dim = 0
+
+        if self.learnable_input_scale:
+            scale_shape = (
+                (1, self.latent_dim)
+                if self.weight_sharing
+                else (self.num_patches, self.latent_dim)
+            )
+            self.input_scale = nn.Parameter(torch.ones(scale_shape))
+        else:
+            self.input_scale = None
 
         if self.weight_sharing:
             coords = self._build_patch_coordinates(self.grid_shape)
@@ -178,7 +191,7 @@ class QuantumPatchGenerator(nn.Module):
             observables=observables,
             input_params=input_params,
             weight_params=weight_params,
-            input_gradients=True,
+            input_gradients=(self.conditional or self.learnable_input_scale),
             default_precision=self.default_precision,
             pass_manager=pass_manager,
         )
@@ -215,7 +228,7 @@ class QuantumPatchGenerator(nn.Module):
         Returns:
         --------
         torch.Tensor
-            Generated images of shape (batch_size, 1, 8, 8) in [0, 1].
+            Generated images of shape (batch_size, 1, 8, 8) in [-1, 1].
         """
         batch_size = z.size(0)
 
@@ -223,25 +236,30 @@ class QuantumPatchGenerator(nn.Module):
             if labels is None:
                 raise ValueError("Class labels must be provided when conditional=True.")
             class_emb = self.class_embedding(labels.long())
-            cond_input = torch.cat([z, class_emb], dim=1)
-        else:
-            cond_input = z
 
         if self.weight_sharing:
+            z_scaled = z * self.input_scale if self.learnable_input_scale else z
+            cond_input = (
+                torch.cat([z_scaled, class_emb], dim=1) if self.conditional else z_scaled
+            )
+
             expanded_input = cond_input.unsqueeze(1).expand(-1, self.num_patches, -1)
             expanded_coords = self.patch_coords.unsqueeze(0).expand(batch_size, -1, -1)
             sub_input = torch.cat([expanded_input, expanded_coords], dim=-1)
             flat_input = sub_input.reshape(batch_size * self.num_patches, -1)
 
             z_exp = self.shared_sub_generator(flat_input)
-            # Map Pauli-Z expectation values from [-1, 1] to [0, 1]
             patches = z_exp.view(
                 batch_size, self.num_patches, self.patch_size, self.patch_size
             )
         else:
             patch_list = []
-            for sub_gen in self.sub_generators:
-                z_exp = sub_gen(cond_input)
+            for patch_idx, sub_gen in enumerate(self.sub_generators):
+                z_p = z * self.input_scale[patch_idx] if self.learnable_input_scale else z
+                sub_cond = (
+                    torch.cat([z_p, class_emb], dim=1) if self.conditional else z_p
+                )
+                z_exp = sub_gen(sub_cond)
                 patch_list.append(
                     z_exp.view(batch_size, self.patch_size, self.patch_size)
                 )
@@ -250,12 +268,288 @@ class QuantumPatchGenerator(nn.Module):
         images = reassemble_patches(patches, grid_shape=self.grid_shape)
         return images.unsqueeze(1)
 
+
+class _PatchWeight(nn.Module):
+    """Holds per-patch variational angles matching TorchConnector's state_dict keys."""
+
+    def __init__(self, num_weights):
+        super().__init__()
+        weight_param = nn.Parameter(torch.empty(num_weights).uniform_(-1.0, 1.0))
+        self.register_parameter("weight", weight_param)
+        self._weights = weight_param
+
+
+class TorchQuantumPatchGenerator(nn.Module):
+    """
+    Exact vectorized PyTorch statevector simulator for the 4-qubit Patch Generator.
+    Mathematically equivalent to Qiskit StatevectorEstimator while supporting GPU
+    parallelization across batches and patches with native PyTorch backpropagation.
+    """
+
+    supports_gpu = True
+
+    def __init__(
+        self,
+        latent_dim=4,
+        patch_size=2,
+        grid_shape=(4, 4),
+        num_layers=2,
+        entanglement="2d_grid",
+        entangling_gate="cx",
+        weight_sharing=False,
+        conditional=False,
+        num_classes=2,
+        class_embed_dim=2,
+        learnable_input_scale=False,
+    ):
+        super().__init__()
+
+        if patch_size != 2:
+            raise ValueError("This 4-qubit patch generator requires patch_size=2.")
+
+        self.latent_dim = latent_dim
+        self.patch_size = patch_size
+        self.grid_shape = tuple(grid_shape)
+        self.num_qubits = patch_size * patch_size  # 4 qubits
+        self.num_layers = num_layers
+        self.entanglement = entanglement
+        self.entangling_gate = entangling_gate
+        self.weight_sharing = weight_sharing
+        self.conditional = conditional
+        self.num_classes = num_classes
+        self.class_embed_dim = class_embed_dim
+        self.learnable_input_scale = learnable_input_scale
+        self.num_patches = self.grid_shape[0] * self.grid_shape[1]
+        self._sample_circuit = None
+
+        self.config = {
+            "latent_dim": self.latent_dim,
+            "patch_size": self.patch_size,
+            "grid_shape": list(self.grid_shape),
+            "num_layers": self.num_layers,
+            "entanglement": self.entanglement,
+            "entangling_gate": self.entangling_gate,
+            "weight_sharing": self.weight_sharing,
+            "conditional": self.conditional,
+            "num_classes": self.num_classes,
+            "class_embed_dim": self.class_embed_dim,
+            "learnable_input_scale": self.learnable_input_scale,
+        }
+
+        if self.conditional:
+            self.class_embedding = nn.Embedding(self.num_classes, self.class_embed_dim)
+        else:
+            self.class_embedding = None
+
+        if self.learnable_input_scale:
+            scale_shape = (
+                (1, self.latent_dim)
+                if self.weight_sharing
+                else (self.num_patches, self.latent_dim)
+            )
+            self.input_scale = nn.Parameter(torch.ones(scale_shape))
+        else:
+            self.input_scale = None
+
+        num_weight_params = (self.num_layers + 1) * self.num_qubits * 2
+        if self.weight_sharing:
+            coords = QuantumPatchGenerator._build_patch_coordinates(self.grid_shape)
+            self.register_buffer("patch_coords", coords)
+            self.shared_sub_generator = _PatchWeight(num_weight_params)
+        else:
+            self.sub_generators = nn.ModuleList(
+                [_PatchWeight(num_weight_params) for _ in range(self.num_patches)]
+            )
+
+        # Precompute Pauli-Z measurement matrix matching Qiskit qubit ordering (q0 = LSB)
+        num_states = 1 << self.num_qubits
+        z_signs = torch.empty((num_states, self.num_qubits), dtype=torch.float32)
+        for state_idx in range(num_states):
+            for q in range(self.num_qubits):
+                z_signs[state_idx, q] = -1.0 if ((state_idx >> q) & 1) else 1.0
+        self.register_buffer("z_signs", z_signs, persistent=False)
+
+        # Precompute entangling gate permutations/signs matching Qiskit circuit
+        nearest_neighbor_edges = [(0, 1), (1, 3), (3, 2), (2, 0)]
+        if self.entanglement in ("2d_grid", "ring"):
+            entangling_edges = nearest_neighbor_edges
+        elif self.entanglement == "full":
+            entangling_edges = [
+                (i, j)
+                for i in range(self.num_qubits)
+                for j in range(i + 1, self.num_qubits)
+            ]
+        elif self.entanglement == "none":
+            entangling_edges = []
+        else:
+            raise ValueError(
+                f"Unsupported entanglement '{self.entanglement}'. "
+                "Use '2d_grid', 'ring', 'full', or 'none'."
+            )
+
+        self._entangling_specs = []
+        for edge_idx, (q_a, q_b) in enumerate(entangling_edges):
+            buf_name = f"ent_op_{edge_idx}"
+            if self.entangling_gate == "cx":
+                perm = torch.tensor(
+                    [
+                        (i ^ (1 << q_b)) if ((i >> q_a) & 1) else i
+                        for i in range(num_states)
+                    ],
+                    dtype=torch.long,
+                )
+                self.register_buffer(buf_name, perm, persistent=False)
+                self._entangling_specs.append(("cx", buf_name))
+            elif self.entangling_gate == "cz":
+                signs = torch.tensor(
+                    [
+                        -1.0 if (((i >> q_a) & 1) and ((i >> q_b) & 1)) else 1.0
+                        for i in range(num_states)
+                    ],
+                    dtype=torch.float32,
+                )
+                self.register_buffer(buf_name, signs, persistent=False)
+                self._entangling_specs.append(("cz", buf_name))
+            else:
+                raise ValueError(
+                    f"Unsupported entangling_gate '{self.entangling_gate}'. Use 'cx' or 'cz'."
+                )
+
+    @property
+    def sample_circuit(self):
+        """Lazily builds and returns the Qiskit QuantumCircuit for circuit inspection."""
+        if self._sample_circuit is None:
+            cond_dim = self.class_embed_dim if self.conditional else 0
+            extra_dim = 2 if self.weight_sharing else 0
+            total_input_dim = self.latent_dim + cond_dim + extra_dim
+            qc, _, _ = QuantumPatchGenerator._build_patch_circuit(self, total_input_dim)
+            self._sample_circuit = qc
+        return self._sample_circuit
+
+    @staticmethod
+    def _apply_ry(state, qubit, theta):
+        axis = 4 - qubit  # dims 1..4 correspond to (q3, q2, q1, q0)
+        half = 0.5 * theta
+        c = torch.cos(half).view(-1, 1, 1, 1)
+        s = torch.sin(half).view(-1, 1, 1, 1)
+        st = state.movedim(axis, -1)
+        s0, s1 = st[..., 0], st[..., 1]
+        new_st = torch.stack((c * s0 - s * s1, s * s0 + c * s1), dim=-1)
+        return new_st.movedim(-1, axis)
+
+    @staticmethod
+    def _apply_rz(state, qubit, theta):
+        axis = 4 - qubit
+        half = 0.5 * theta
+        phase0 = torch.complex(torch.cos(half), -torch.sin(half)).view(-1, 1, 1, 1)
+        phase1 = phase0.conj()
+        st = state.movedim(axis, -1)
+        s0, s1 = st[..., 0], st[..., 1]
+        new_st = torch.stack((phase0 * s0, phase1 * s1), dim=-1)
+        return new_st.movedim(-1, axis)
+
+    def _simulate_circuits(self, inputs_flat, weights_flat):
+        n_circuits = inputs_flat.size(0)
+        complex_dtype = (
+            torch.complex128 if inputs_flat.dtype == torch.float64 else torch.complex64
+        )
+        state = torch.zeros(
+            (n_circuits, 16), dtype=complex_dtype, device=inputs_flat.device
+        )
+        state[:, 0] = 1.0
+        state = state.view(n_circuits, 2, 2, 2, 2)
+
+        # 1. Angle Encoding Layer
+        for idx in range(inputs_flat.size(1)):
+            qubit = idx % self.num_qubits
+            angle = inputs_flat[:, idx]
+            if (idx // self.num_qubits) % 2 == 0:
+                state = self._apply_ry(state, qubit, angle)
+            else:
+                state = self._apply_rz(state, qubit, angle)
+
+        # 2. Locality-Preserving Variational Ansatz
+        w_idx = 0
+        for _ in range(self.num_layers):
+            for q in range(self.num_qubits):
+                state = self._apply_ry(state, q, weights_flat[:, w_idx])
+                state = self._apply_rz(state, q, weights_flat[:, w_idx + 1])
+                w_idx += 2
+
+            if self._entangling_specs:
+                state_flat = state.reshape(n_circuits, 16)
+                for op_type, buf_name in self._entangling_specs:
+                    op_tensor = getattr(self, buf_name)
+                    if op_type == "cx":
+                        state_flat = state_flat[:, op_tensor]
+                    else:
+                        state_flat = state_flat * op_tensor
+                state = state_flat.view(n_circuits, 2, 2, 2, 2)
+
+        # Final single-qubit rotation layer
+        for q in range(self.num_qubits):
+            state = self._apply_ry(state, q, weights_flat[:, w_idx])
+            state = self._apply_rz(state, q, weights_flat[:, w_idx + 1])
+            w_idx += 2
+
+        probs = state.reshape(n_circuits, 16).abs().pow(2)
+        return probs @ self.z_signs.to(probs.dtype)
+
+    def forward(self, z, labels=None):
+        batch_size = z.size(0)
+
+        if self.conditional:
+            if labels is None:
+                raise ValueError("Class labels must be provided when conditional=True.")
+            class_emb = self.class_embedding(labels.long())
+
+        if self.weight_sharing:
+            z_scaled = z * self.input_scale if self.learnable_input_scale else z
+            cond_input = (
+                torch.cat([z_scaled, class_emb], dim=1) if self.conditional else z_scaled
+            )
+            expanded_input = cond_input.unsqueeze(1).expand(-1, self.num_patches, -1)
+            expanded_coords = self.patch_coords.unsqueeze(0).expand(batch_size, -1, -1)
+            inputs_flat = torch.cat([expanded_input, expanded_coords], dim=-1).reshape(
+                batch_size * self.num_patches, -1
+            )
+            weights_flat = self.shared_sub_generator.weight.unsqueeze(0).expand(
+                batch_size * self.num_patches, -1
+            )
+        else:
+            z_patches = z.unsqueeze(1).expand(-1, self.num_patches, -1)
+            if self.learnable_input_scale:
+                z_patches = z_patches * self.input_scale.unsqueeze(0)
+            if self.conditional:
+                emb_patches = class_emb.unsqueeze(1).expand(-1, self.num_patches, -1)
+                inputs_flat = torch.cat([z_patches, emb_patches], dim=-1).reshape(
+                    batch_size * self.num_patches, -1
+                )
+            else:
+                inputs_flat = z_patches.reshape(batch_size * self.num_patches, -1)
+
+            patch_weights = torch.stack(
+                [sg.weight for sg in self.sub_generators], dim=0
+            )
+            weights_flat = patch_weights.unsqueeze(0).expand(batch_size, -1, -1).reshape(
+                batch_size * self.num_patches, -1
+            )
+
+        z_exp = self._simulate_circuits(inputs_flat, weights_flat)
+        patches = z_exp.view(batch_size, self.num_patches, self.patch_size, self.patch_size)
+        images = reassemble_patches(patches, grid_shape=self.grid_shape)
+        return images.unsqueeze(1)
+
+
 def build_estimator_from_config(backend_cfg):
-    """Creates a Qiskit Estimator primitive from a YAML 'backend' section."""
+    """Creates a Qiskit Estimator primitive (or torch_statevector tag) from YAML config."""
     if not backend_cfg or backend_cfg.get("type", "statevector") == "statevector":
         return StatevectorEstimator()
 
     backend_type = backend_cfg["type"]
+    if backend_type == "torch_statevector":
+        return "torch_statevector"
+
     if backend_type == "aer_noisy":
         from qiskit_aer.noise import NoiseModel, ReadoutError, depolarizing_error
         from qiskit_aer.primitives import EstimatorV2 as AerEstimator
@@ -282,6 +576,7 @@ def build_estimator_from_config(backend_cfg):
 
     raise ValueError(f"Unsupported backend type '{backend_type}'.")
 
+
 def create_quantum_generator(
     latent_dim=4,
     patch_size=2,
@@ -293,10 +588,26 @@ def create_quantum_generator(
     conditional=False,
     num_classes=2,
     class_embed_dim=2,
+    learnable_input_scale=False,
     estimator=None,
     default_precision=0.0,
     pass_manager=None,
 ):
+    if estimator == "torch_statevector":
+        return TorchQuantumPatchGenerator(
+            latent_dim=latent_dim,
+            patch_size=patch_size,
+            grid_shape=grid_shape,
+            num_layers=num_layers,
+            entanglement=entanglement,
+            entangling_gate=entangling_gate,
+            weight_sharing=weight_sharing,
+            conditional=conditional,
+            num_classes=num_classes,
+            class_embed_dim=class_embed_dim,
+            learnable_input_scale=learnable_input_scale,
+        )
+
     return QuantumPatchGenerator(
         latent_dim=latent_dim,
         patch_size=patch_size,
@@ -308,6 +619,7 @@ def create_quantum_generator(
         conditional=conditional,
         num_classes=num_classes,
         class_embed_dim=class_embed_dim,
+        learnable_input_scale=learnable_input_scale,
         estimator=estimator,
         default_precision=default_precision,
         pass_manager=pass_manager,

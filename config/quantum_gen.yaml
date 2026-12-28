@@ -1,14 +1,15 @@
-experiment_name: "qgan_2d_grid"
+experiment_name: "qgan_L4_lr01_dislr0001_grid"
 
 dataset:
   classes: [0]
   normalize: true
 
 model:
+  learnable_input_scale: true
   latent_dim: 4
   patch_size: 2
   grid_shape: [4, 4]
-  num_layers: 2
+  num_layers: 4
   entanglement: "2d_grid"   # Options: "none", "2d_grid", "ring", "full"
   entangling_gate: "cx"     # "cx" or "cz"
   weight_sharing: false
@@ -18,7 +19,7 @@ model:
   default_precision: 0.0    # 0.0 = no noise
 
 backend:
-  type: "statevector"       # "statevector" | "aer_noisy"
+  type: "torch_statevector"  # "torch_statevector" (GPU) | "statevector" | "aer_noisy"
   shots: null
   noise:
     two_qubit_depolarizing: 0.0
@@ -26,12 +27,12 @@ backend:
 
 optimizer:
   type: "adam"              # "adam" | "spsa"
-  lr: 0.005
+  lr: 0.01
   betas: [0.5, 0.999]
 
 training:
-  epochs: 100
-  batch_size: 8
+  epochs: 200
+  batch_size: 16
   seed: 42
   discriminator_config: "config/discriminator.yaml"
-  save_every: 10
+  save_every: 20
