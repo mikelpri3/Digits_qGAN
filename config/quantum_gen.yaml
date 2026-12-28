@@ -1,4 +1,4 @@
-experiment_name: "qgan_L4_lr0005_dislr00005_grid"
+experiment_name: "qgan_L3_lr002_dislr0002_grid"
 
 dataset:
   classes: [0]
@@ -9,7 +9,7 @@ model:
   latent_dim: 4
   patch_size: 2
   grid_shape: [4, 4]
-  num_layers: 4
+  num_layers: 3
   entanglement: "2d_grid"   # Options: "none", "2d_grid", "ring", "full"
   entangling_gate: "cx"     # "cx" or "cz"
   weight_sharing: false
@@ -27,7 +27,7 @@ backend:
 
 optimizer:
   type: "adam"              # "adam" | "spsa"
-  lr: 0.0005
+  lr: 0.002
   betas: [0.5, 0.999]
 
 training:
@@ -36,3 +36,5 @@ training:
   seed: 42
   discriminator_config: "config/discriminator.yaml"
   save_every: 20
+  diversity_weight: 3.0
+  diversity_target: 0.15

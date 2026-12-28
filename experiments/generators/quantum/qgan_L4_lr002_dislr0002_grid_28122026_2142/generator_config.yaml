@@ -1,0 +1,40 @@
+experiment_name: qgan_L4_lr002_dislr0002_grid
+dataset:
+  classes:
+  - 0
+  normalize: true
+model:
+  learnable_input_scale: true
+  latent_dim: 4
+  patch_size: 2
+  grid_shape:
+  - 4
+  - 4
+  num_layers: 4
+  entanglement: 2d_grid
+  entangling_gate: cx
+  weight_sharing: false
+  conditional: false
+  num_classes: 2
+  class_embed_dim: 2
+  default_precision: 0.0
+backend:
+  type: torch_statevector
+  shots: null
+  noise:
+    two_qubit_depolarizing: 0.0
+    readout_error: 0.0
+optimizer:
+  type: adam
+  lr: 0.002
+  betas:
+  - 0.5
+  - 0.999
+training:
+  epochs: 200
+  batch_size: 16
+  seed: 42
+  discriminator_config: config/discriminator.yaml
+  save_every: 20
+  diversity_weight: 3.0
+  diversity_target: 0.15

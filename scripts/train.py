@@ -302,15 +302,17 @@ def train_quantum_gan(
     experiments_dir="experiments/generators/quantum",
 ):
     """
-    Trains the Hybrid Quantum Patch-GAN (with Parameter-Shift/Adam or SPSA)
-    and saves checkpoints, sample grids, configurations, and training metrics.
+    Trains the Hybrid Quantum Patch-GAN (with Parameter-Shift/Adam, PyTorch GPU
+    statevector, or SPSA) and saves checkpoints, sample grids, configurations,
+    and training metrics.
     """
     q_cfg = load_config(config_path)
     train_cfg = q_cfg["training"]
     d_cfg = load_config(disc_config_path or train_cfg["discriminator_config"])
 
     _set_seed(train_cfg.get("seed", 42))
-    # Classical discriminator can use GPU; Qiskit TorchConnector runs on CPU
+    # Classical discriminator can use GPU; Qiskit TorchConnector runs on CPU,
+    # while TorchQuantumPatchGenerator supports GPU directly.
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # 1. Experiment folder & configuration snapshot
@@ -358,7 +360,7 @@ def train_quantum_gan(
         betas=tuple(d_opt_cfg.get("betas", (0.5, 0.999))),
     )
 
-    # Fixed noise on CPU for the quantum generator
+    # Fixed noise for tracking visual progression across epochs
     latent_dim = q_cfg["model"]["latent_dim"]
     g_cond = q_cfg["model"].get("conditional", False)
     d_cond = d_cfg["model"].get("conditional", False)
@@ -369,11 +371,13 @@ def train_quantum_gan(
     history = {"d_loss": [], "g_loss": [], "d_real_score": [], "d_fake_score": []}
     epochs = train_cfg["epochs"]
     save_every = train_cfg.get("save_every", 10)
-    spsa_step = 0
-    train_start_time = time.perf_counter()
-
     g_steps = int(train_cfg.get("g_steps", 1))
     real_label_val = float(train_cfg.get("real_label_smooth", 1.0))
+    diversity_weight = float(train_cfg.get("diversity_weight", 0.0))
+    diversity_target = float(train_cfg.get("diversity_target", 0.15))
+
+    spsa_step = 0
+    train_start_time = time.perf_counter()
 
     # 5. Adversarial Training Loop
     for epoch in range(1, epochs + 1):
@@ -389,16 +393,17 @@ def train_quantum_gan(
             batch_start_time = time.perf_counter()
             bs = real_imgs.size(0)
             real_imgs = real_imgs.to(device)
-            g_labels = batch_labels if g_cond else None
+            g_labels = batch_labels.to(qg_device) if g_cond else None
             d_labels = batch_labels.to(device) if d_cond else None
 
             real_targets = torch.ones(bs, 1, device=device)
+            real_smooth_targets = torch.full((bs, 1), real_label_val, device=device)
             fake_targets = torch.zeros(bs, 1, device=device)
 
             # --- Step A: Update Discriminator ---
             opt_d.zero_grad()
             real_preds = disc(real_imgs, labels=d_labels)
-            loss_real = criterion(real_preds, real_targets)
+            loss_real = criterion(real_preds, real_smooth_targets)
 
             z = torch.randn(bs, latent_dim, device=qg_device)
             with torch.no_grad():
@@ -419,6 +424,30 @@ def train_quantum_gan(
                     gen_imgs = q_gen(z, labels=g_labels).to(device)
                     gen_preds = disc(gen_imgs, labels=d_labels)
                     g_loss_val = criterion(gen_preds, real_targets)
+
+                    # Mode-seeking hinge regularization to prevent mode collapse
+                    if diversity_weight > 0.0 and bs >= 2:
+                        if g_cond:
+                            z2 = torch.randn(bs, latent_dim, device=qg_device)
+                            gen_imgs_2 = q_gen(z2, labels=g_labels).to(device)
+                            img_diff = torch.mean(
+                                torch.abs(gen_imgs - gen_imgs_2), dim=(1, 2, 3)
+                            )
+                            z_diff = torch.mean(torch.abs(z - z2), dim=1)
+                        else:
+                            half = bs // 2
+                            img_diff = torch.mean(
+                                torch.abs(gen_imgs[:half] - gen_imgs[half : 2 * half]),
+                                dim=(1, 2, 3),
+                            )
+                            z_diff = torch.mean(
+                                torch.abs(z[:half] - z[half : 2 * half]), dim=1
+                            )
+                        div_loss = torch.clamp(
+                            diversity_target - img_diff / (z_diff + 1e-6), min=0.0
+                        ).mean()
+                        g_loss_val = g_loss_val + diversity_weight * div_loss
+
                     g_loss_val.backward()
                     opt_g.step()
                     g_loss_batch += g_loss_val.item()

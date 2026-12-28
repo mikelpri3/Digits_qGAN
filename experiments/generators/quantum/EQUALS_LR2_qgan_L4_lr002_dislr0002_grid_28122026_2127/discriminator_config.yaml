@@ -1,0 +1,17 @@
+model:
+  image_size: 8
+  in_channels: 1
+  conv_channels:
+  - 8
+  - 16
+  leaky_relu_slope: 0.2
+  dropout_p: 0.0
+  use_batchnorm: false
+  conditional: false
+  num_classes: 2
+  class_embed_dim: 1
+optimizer:
+  lr: 0.0002
+  betas:
+  - 0.5
+  - 0.999
