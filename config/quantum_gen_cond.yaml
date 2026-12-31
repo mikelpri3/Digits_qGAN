@@ -1,0 +1,40 @@
+experiment_name: "qgan_L2_grid_cond"
+
+dataset:
+  classes: [0, 1]
+  normalize: true
+
+model:
+  learnable_input_scale: true
+  latent_dim: 4
+  patch_size: 2
+  grid_shape: [4, 4]
+  num_layers: 2
+  entanglement: "2d_grid"   # Options: "none", "2d_grid", "ring", "full"
+  entangling_gate: "cx"     # "cx" or "cz"
+  weight_sharing: false
+  conditional: true
+  num_classes: 2
+  class_embed_dim: 4
+  default_precision: 0.0    # 0.0 = no noise
+
+backend:
+  type: "torch_statevector"  # "torch_statevector" (GPU) | "statevector" | "aer_noisy"
+  shots: null
+  noise:
+    two_qubit_depolarizing: 0.0
+    readout_error: 0.0
+
+optimizer:
+  type: "adam"              # "adam" | "spsa"
+  lr: 0.005
+  betas: [0.5, 0.999]
+
+training:
+  epochs: 200
+  batch_size: 16
+  seed: 42
+  discriminator_config: "config/discriminator_cond.yaml"
+  save_every: 20
+  diversity_weight: 3.0
+  diversity_target: 0.15

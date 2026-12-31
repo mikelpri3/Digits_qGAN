@@ -82,10 +82,11 @@ class QuantumPatchGenerator(nn.Module):
             cond_dim = 0
 
         if self.learnable_input_scale:
+            scale_dim = self.latent_dim + cond_dim
             scale_shape = (
-                (1, self.latent_dim)
+                (1, scale_dim)
                 if self.weight_sharing
-                else (self.num_patches, self.latent_dim)
+                else (self.num_patches, scale_dim)
             )
             self.input_scale = nn.Parameter(torch.ones(scale_shape))
         else:
@@ -110,6 +111,30 @@ class QuantumPatchGenerator(nn.Module):
             self.sub_generators = nn.ModuleList(sub_generators)
             self.sample_circuit = sample_circuit
 
+    def _get_encoding_schedule(self, input_dim):
+        """
+        Maps each input feature to (gate_type, qubit).
+        Both latent z and conditional class embeddings start with RY rotations
+        so class conditioning is never lost as a global phase on |0>.
+        """
+        cond_dim = self.class_embed_dim if self.conditional else 0
+        cond_end = self.latent_dim + cond_dim
+        schedule = []
+        for idx in range(input_dim):
+            if idx < self.latent_dim:
+                qubit = idx % self.num_qubits
+                gate = "ry" if (idx // self.num_qubits) % 2 == 0 else "rz"
+            elif idx < cond_end:
+                rel_idx = idx - self.latent_dim
+                qubit = rel_idx % self.num_qubits
+                gate = "ry" if (rel_idx // self.num_qubits) % 2 == 0 else "rz"
+            else:
+                rel_idx = idx - cond_end
+                qubit = rel_idx % self.num_qubits
+                gate = "rz" if (rel_idx // self.num_qubits) % 2 == 0 else "ry"
+            schedule.append((gate, qubit))
+        return schedule
+
     def _build_patch_circuit(self, input_dim):
         """
         Builds a 4-qubit parameterized circuit with:
@@ -119,11 +144,10 @@ class QuantumPatchGenerator(nn.Module):
         qc = QuantumCircuit(self.num_qubits)
         input_params = ParameterVector("x", input_dim)
 
-        # 1. Angle Encoding Layer (RY first, then RZ, cycling across the 4 qubits)
-        for idx, param in enumerate(input_params):
-            qubit = idx % self.num_qubits
-            layer_type = (idx // self.num_qubits) % 2
-            if layer_type == 0:
+        # 1. Angle Encoding Layer
+        schedule = self._get_encoding_schedule(input_dim)
+        for param, (gate, qubit) in zip(input_params, schedule):
+            if gate == "ry":
                 qc.ry(param, qubit)
             else:
                 qc.rz(param, qubit)
@@ -236,14 +260,17 @@ class QuantumPatchGenerator(nn.Module):
             if labels is None:
                 raise ValueError("Class labels must be provided when conditional=True.")
             class_emb = self.class_embedding(labels.long())
+            base_input = torch.cat([z, class_emb], dim=1)
+        else:
+            base_input = z
 
         if self.weight_sharing:
-            z_scaled = z * self.input_scale if self.learnable_input_scale else z
-            cond_input = (
-                torch.cat([z_scaled, class_emb], dim=1) if self.conditional else z_scaled
+            scaled_input = (
+                base_input * self.input_scale
+                if self.learnable_input_scale
+                else base_input
             )
-
-            expanded_input = cond_input.unsqueeze(1).expand(-1, self.num_patches, -1)
+            expanded_input = scaled_input.unsqueeze(1).expand(-1, self.num_patches, -1)
             expanded_coords = self.patch_coords.unsqueeze(0).expand(batch_size, -1, -1)
             sub_input = torch.cat([expanded_input, expanded_coords], dim=-1)
             flat_input = sub_input.reshape(batch_size * self.num_patches, -1)
@@ -255,9 +282,10 @@ class QuantumPatchGenerator(nn.Module):
         else:
             patch_list = []
             for patch_idx, sub_gen in enumerate(self.sub_generators):
-                z_p = z * self.input_scale[patch_idx] if self.learnable_input_scale else z
                 sub_cond = (
-                    torch.cat([z_p, class_emb], dim=1) if self.conditional else z_p
+                    base_input * self.input_scale[patch_idx]
+                    if self.learnable_input_scale
+                    else base_input
                 )
                 z_exp = sub_gen(sub_cond)
                 patch_list.append(
@@ -336,16 +364,20 @@ class TorchQuantumPatchGenerator(nn.Module):
             "learnable_input_scale": self.learnable_input_scale,
         }
 
+
         if self.conditional:
             self.class_embedding = nn.Embedding(self.num_classes, self.class_embed_dim)
+            cond_dim = self.class_embed_dim
         else:
             self.class_embedding = None
+            cond_dim = 0
 
         if self.learnable_input_scale:
+            scale_dim = self.latent_dim + cond_dim
             scale_shape = (
-                (1, self.latent_dim)
+                (1, scale_dim)
                 if self.weight_sharing
-                else (self.num_patches, self.latent_dim)
+                else (self.num_patches, scale_dim)
             )
             self.input_scale = nn.Parameter(torch.ones(scale_shape))
         else:
@@ -414,7 +446,8 @@ class TorchQuantumPatchGenerator(nn.Module):
                 raise ValueError(
                     f"Unsupported entangling_gate '{self.entangling_gate}'. Use 'cx' or 'cz'."
                 )
-
+    _get_encoding_schedule = QuantumPatchGenerator._get_encoding_schedule
+    
     @property
     def sample_circuit(self):
         """Lazily builds and returns the Qiskit QuantumCircuit for circuit inspection."""
@@ -460,10 +493,10 @@ class TorchQuantumPatchGenerator(nn.Module):
         state = state.view(n_circuits, 2, 2, 2, 2)
 
         # 1. Angle Encoding Layer
-        for idx in range(inputs_flat.size(1)):
-            qubit = idx % self.num_qubits
+        schedule = QuantumPatchGenerator._get_encoding_schedule(self, inputs_flat.size(1))
+        for idx, (gate, qubit) in enumerate(schedule):
             angle = inputs_flat[:, idx]
-            if (idx // self.num_qubits) % 2 == 0:
+            if gate == "ry":
                 state = self._apply_ry(state, qubit, angle)
             else:
                 state = self._apply_rz(state, qubit, angle)
@@ -502,13 +535,17 @@ class TorchQuantumPatchGenerator(nn.Module):
             if labels is None:
                 raise ValueError("Class labels must be provided when conditional=True.")
             class_emb = self.class_embedding(labels.long())
+            base_input = torch.cat([z, class_emb], dim=1)
+        else:
+            base_input = z
 
         if self.weight_sharing:
-            z_scaled = z * self.input_scale if self.learnable_input_scale else z
-            cond_input = (
-                torch.cat([z_scaled, class_emb], dim=1) if self.conditional else z_scaled
+            scaled_input = (
+                base_input * self.input_scale
+                if self.learnable_input_scale
+                else base_input
             )
-            expanded_input = cond_input.unsqueeze(1).expand(-1, self.num_patches, -1)
+            expanded_input = scaled_input.unsqueeze(1).expand(-1, self.num_patches, -1)
             expanded_coords = self.patch_coords.unsqueeze(0).expand(batch_size, -1, -1)
             inputs_flat = torch.cat([expanded_input, expanded_coords], dim=-1).reshape(
                 batch_size * self.num_patches, -1
@@ -517,16 +554,10 @@ class TorchQuantumPatchGenerator(nn.Module):
                 batch_size * self.num_patches, -1
             )
         else:
-            z_patches = z.unsqueeze(1).expand(-1, self.num_patches, -1)
+            inputs_patches = base_input.unsqueeze(1).expand(-1, self.num_patches, -1)
             if self.learnable_input_scale:
-                z_patches = z_patches * self.input_scale.unsqueeze(0)
-            if self.conditional:
-                emb_patches = class_emb.unsqueeze(1).expand(-1, self.num_patches, -1)
-                inputs_flat = torch.cat([z_patches, emb_patches], dim=-1).reshape(
-                    batch_size * self.num_patches, -1
-                )
-            else:
-                inputs_flat = z_patches.reshape(batch_size * self.num_patches, -1)
+                inputs_patches = inputs_patches * self.input_scale.unsqueeze(0)
+            inputs_flat = inputs_patches.reshape(batch_size * self.num_patches, -1)
 
             patch_weights = torch.stack(
                 [sg.weight for sg in self.sub_generators], dim=0
