@@ -1,4 +1,4 @@
-experiment_name: qgan_L4_grid_cond_noise_0pct
+experiment_name: qgan_L4_grid_cond_FakeJakartaV2
 dataset:
   classes:
   - 0
@@ -20,12 +20,12 @@ model:
   class_embed_dim: 4
   default_precision: 0.0
 backend:
-  type: aer_noisy
-  name: FakeManilaV2
+  type: fake_backend
+  name: FakeJakartaV2
   shots: 256
   noise:
-    two_qubit_depolarizing: 0.0
-    readout_error: 0.0
+    two_qubit_depolarizing: 0.01
+    readout_error: 0.01
 optimizer:
   type: spsa
   lr: 0.15

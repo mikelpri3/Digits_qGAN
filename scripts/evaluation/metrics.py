@@ -460,7 +460,7 @@ def plot_ablation_comparison(
     bars0 = axes[0].bar(x, fd_vals, width=0.55)
     axes[0].set_xticks(x)
     axes[0].set_xticklabels(display_labels, rotation=15, ha="right")
-    axes[0].set_ylabel("Frechet Distance (lower is better)")
+    axes[0].set_ylabel("Frechet Distance")
     axes[0].set_title("Frechet Distance")
     axes[0].grid(True, axis="y", linestyle="--", alpha=0.4)
     for bar, val in zip(bars0, fd_vals):
@@ -469,7 +469,7 @@ def plot_ablation_comparison(
     bars1 = axes[1].bar(x, ssim_vals, width=0.55)
     axes[1].set_xticks(x)
     axes[1].set_xticklabels(display_labels, rotation=15, ha="right")
-    axes[1].set_ylabel("SSIM (higher is better)")
+    axes[1].set_ylabel("SSIM")
     axes[1].set_title("Structural Similarity (SSIM)")
     axes[1].set_ylim(0.0, 1.05)
     axes[1].grid(True, axis="y", linestyle="--", alpha=0.4)
@@ -897,13 +897,13 @@ def plot_entanglement_parameter_benchmark(
         (
             axes[0],
             "frechet_distance",
-            "Frechet Distance (lower is better)",
+            "Frechet Distance",
             "Feature Distribution Quality (FD)",
         ),
         (
             axes[1],
             ssim_metric,
-            "SSIM (higher is better)",
+            "SSIM",
             ssim_subtitle,
         ),
     ]:
@@ -985,10 +985,10 @@ def plot_noise_sweep_benchmark(
         print(f"{lvl:>6.1f}% | {row['frechet_distance']:>10.4f} | {row['ssim_1nn']:>14.4f} | {row['experiment']}")
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-    ssim_label = "1-NN SSIM (higher is better)" if ssim_metric == "ssim_1nn" else "Prototype SSIM (higher is better)"
+    ssim_label = "1-NN SSIM " if ssim_metric == "ssim_1nn" else "Prototype SSIM "
 
     for ax, key, ylabel, sub_title in [
-        (axes[0], "frechet_distance", "Frechet Distance (lower is better)", "Feature Distribution Quality (FD)"),
+        (axes[0], "frechet_distance", "Frechet Distance", "Feature Distribution Quality (FD)"),
         (axes[1], ssim_metric, ssim_label, "Structural Similarity (SSIM)"),
     ]:
         ys = [r[key] for r in noisy_rows]

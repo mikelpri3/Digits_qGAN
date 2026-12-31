@@ -1,4 +1,4 @@
-experiment_name: qgan_L4_grid_cond_FakeManilaV2
+experiment_name: qgan_L4_grid_cond_FakeBelemV2
 dataset:
   classes:
   - 0
@@ -21,7 +21,7 @@ model:
   default_precision: 0.0
 backend:
   type: fake_backend
-  name: FakeManilaV2
+  name: FakeBelemV2
   shots: 256
   noise:
     two_qubit_depolarizing: 0.01

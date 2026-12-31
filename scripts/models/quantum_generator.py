@@ -696,7 +696,7 @@ def build_backend_from_config(backend_cfg):
     if backend_type == "fake_backend":
         import qiskit_ibm_runtime.fake_provider as fake_provider
         from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
-        from qiskit_aer import AerSimulator
+        from qiskit_aer.noise import NoiseModel
         from qiskit_aer.primitives import EstimatorV2 as AerEstimator
 
         backend_name = backend_cfg.get("name", "FakeManilaV2")
@@ -704,15 +704,17 @@ def build_backend_from_config(backend_cfg):
             raise ValueError(f"Unknown IBM fake backend '{backend_name}'.")
 
         fake_backend = getattr(fake_provider, backend_name)()
-        sim = AerSimulator.from_backend(fake_backend)
-        pass_manager = generate_preset_pass_manager(optimization_level=1, backend=sim)
-        estimator = AerEstimator.from_backend(sim)
+        pass_manager = generate_preset_pass_manager(
+            optimization_level=1, backend=fake_backend
+        )
+        noise_model = NoiseModel.from_backend(fake_backend)
 
+        options = {"backend_options": {"noise_model": noise_model}}
         shots = backend_cfg.get("shots")
         if shots is not None:
-            estimator.options.default_precision = float(1.0 / np.sqrt(shots))
+            options["default_precision"] = float(1.0 / np.sqrt(shots))
 
-        return estimator, pass_manager
+        return AerEstimator(options=options), pass_manager
 
     raise ValueError(f"Unsupported backend type '{backend_type}'.")
 
