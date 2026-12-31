@@ -1,0 +1,14 @@
+{
+  "experiment": "baseline_4_cond_31122026_1121",
+  "exp_dir": "experiments/generators/classical/baseline_4_cond_31122026_1121",
+  "model_type": "classical",
+  "classes": [
+    0,
+    1
+  ],
+  "train_acc": 1.0,
+  "num_samples_per_class": 200,
+  "epochs": 30,
+  "checkpoint_tag": "final",
+  "seed": 42
+}

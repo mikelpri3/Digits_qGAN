@@ -21,6 +21,7 @@ from scripts.models.classical_generator import (
 )
 from scripts.models.discriminator import create_discriminator
 from scripts.models.quantum_generator import (
+    build_backend_from_config,
     build_estimator_from_config,
     create_quantum_generator,
 )
@@ -100,6 +101,35 @@ def _save_history(history, exp_dir):
     with open(Path(exp_dir) / "history.json", "w", encoding="utf-8") as f:
         json.dump(history, f, indent=2)
 
+def _compute_batch_diversity_loss(gen_imgs, z, labels, diversity_target):
+    """Computes same-class mode-seeking hinge loss within a single batch."""
+    bs = gen_imgs.size(0)
+    if bs < 2:
+        return gen_imgs.new_tensor(0.0)
+
+    z_dev = z.to(gen_imgs.device)
+    if labels is None:
+        half = bs // 2
+        img_diff = torch.mean(torch.abs(gen_imgs[:half] - gen_imgs[half : 2 * half]), dim=(1, 2, 3))
+        z_diff = torch.mean(torch.abs(z_dev[:half] - z_dev[half : 2 * half]), dim=1)
+        return torch.clamp(diversity_target - img_diff / (z_diff + 1e-6), min=0.0).mean()
+
+    pair_losses = []
+    labels_dev = labels.to(gen_imgs.device)
+    for cls_val in torch.unique(labels_dev):
+        idx = torch.nonzero(labels_dev == cls_val, as_tuple=True)[0]
+        half_c = idx.numel() // 2
+        if half_c == 0:
+            continue
+        i1, i2 = idx[:half_c], idx[half_c : 2 * half_c]
+        img_diff = torch.mean(torch.abs(gen_imgs[i1] - gen_imgs[i2]), dim=(1, 2, 3))
+        z_diff = torch.mean(torch.abs(z_dev[i1] - z_dev[i2]), dim=1)
+        pair_losses.append(torch.clamp(diversity_target - img_diff / (z_diff + 1e-6), min=0.0))
+
+    if not pair_losses:
+        return gen_imgs.new_tensor(0.0)
+    return torch.cat(pair_losses, dim=0).mean()
+
 
 def _spsa_generator_step(
     q_gen,
@@ -116,46 +146,51 @@ def _spsa_generator_step(
     A=10.0,
     alpha=0.602,
     gamma=0.101,
+    diversity_weight=0.0,
+    diversity_target=0.15,
 ):
     """
-    Performs one SPSA (Simultaneous Perturbation Stochastic Approximation)
-    optimization step on the quantum generator without backpropagation.
+    Performs one SPSA optimization step on the quantum generator without backpropagation.
     """
     params = [p for p in q_gen.parameters() if p.requires_grad]
     a_k = lr / ((step_idx + 1.0 + A) ** alpha)
     c_k = c_init / ((step_idx + 1.0) ** gamma)
 
-    # Rademacher perturbations (+1 / -1) with the same shape as each parameter tensor
     deltas = [
         (torch.randint(0, 2, p.shape, device=p.device, dtype=p.dtype) * 2.0 - 1.0)
         for p in params
     ]
 
     with torch.no_grad():
-        # Evaluate at theta + c_k * delta
         for p, d in zip(params, deltas):
             p.add_(c_k * d)
         fake_plus = q_gen(z, labels=g_labels).to(device)
-        loss_plus = criterion(discriminator(fake_plus, labels=d_labels), real_targets).item()
+        loss_plus = criterion(discriminator(fake_plus, labels=d_labels), real_targets)
+        if diversity_weight > 0.0:
+            loss_plus = loss_plus + diversity_weight * _compute_batch_diversity_loss(
+                fake_plus, z, g_labels, diversity_target
+            )
+        loss_plus_val = loss_plus.item()
 
-        # Evaluate at theta - c_k * delta (subtract 2 * c_k * delta from theta + c_k * delta)
         for p, d in zip(params, deltas):
             p.sub_(2.0 * c_k * d)
         fake_minus = q_gen(z, labels=g_labels).to(device)
-        loss_minus = criterion(discriminator(fake_minus, labels=d_labels), real_targets).item()
+        loss_minus = criterion(discriminator(fake_minus, labels=d_labels), real_targets)
+        if diversity_weight > 0.0:
+            loss_minus = loss_minus + diversity_weight * _compute_batch_diversity_loss(
+                fake_minus, z, g_labels, diversity_target
+            )
+        loss_minus_val = loss_minus.item()
 
-        # Restore theta and apply SPSA gradient estimate
-        grad_scale = (loss_plus - loss_minus) / (2.0 * c_k)
+        grad_scale = (loss_plus_val - loss_minus_val) / (2.0 * c_k)
         for p, d in zip(params, deltas):
-            p.add_(c_k * d)              # restore original theta
-            p.sub_(a_k * grad_scale * d) # theta <- theta - a_k * g_hat
+            p.add_(c_k * d)
+            p.sub_(a_k * grad_scale * d)
 
-    return 0.5 * (loss_plus + loss_minus)
+    return 0.5 * (loss_plus_val + loss_minus_val)
 
 
-# ==============================================================================
-# 1. CLASSICAL PATCH-GAN TRAINING
-# ==============================================================================
+# CLASSICAL PATCH-GAN TRAINING
 def train_classical_gan(
     config_path="config/classical_gen.yaml",
     disc_config_path=None,
@@ -293,9 +328,9 @@ def train_classical_gan(
     }
 
 
-# ==============================================================================
-# 2. QUANTUM PATCH-GAN TRAINING
-# ==============================================================================
+
+# QUANTUM PATCH-GAN TRAINING
+
 def train_quantum_gan(
     config_path="config/quantum_gen.yaml",
     disc_config_path=None,
@@ -306,7 +341,7 @@ def train_quantum_gan(
     statevector, or SPSA) and saves checkpoints, sample grids, configurations,
     and training metrics.
     """
-    q_cfg = load_config(config_path)
+    q_cfg = dict(config_path) if isinstance(config_path, dict) else load_config(config_path)
     train_cfg = q_cfg["training"]
     d_cfg = load_config(disc_config_path or train_cfg["discriminator_config"])
 
@@ -517,10 +552,231 @@ def train_quantum_gan(
         "history": history,
     }
 
+class CASClassifier(nn.Module):
+    """Lightweight 2D CNN classifier used for Classifier Accuracy Score (CAS)."""
 
-# ==============================================================================
-# CLI ENTRY POINT (optional, besides importing in main.ipynb)
-# ==============================================================================
+    def __init__(self, num_classes=2):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d((2, 2)),
+            nn.Flatten(),
+            nn.Linear(32 * 2 * 2, 32),
+            nn.ReLU(inplace=True),
+            nn.Linear(32, num_classes),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+def _resolve_experiment_dir(exp_name_or_path):
+    """Resolves either a full path or a folder name inside experiments/generators/."""
+    candidate = Path(exp_name_or_path)
+    if candidate.exists():
+        return candidate
+
+    for root in (
+        Path("experiments/generators/classical"),
+        Path("experiments/generators/quantum"),
+    ):
+        target = root / exp_name_or_path
+        if target.exists():
+            return target
+
+    raise FileNotFoundError(
+        f"Experiment folder '{exp_name_or_path}' not found directly or under "
+        "experiments/generators/{classical,quantum}/."
+    )
+
+
+def train_cas_classifier(
+    exp_name_or_path,
+    classifiers_dir="experiments/classifiers",
+    num_samples_per_class=200,
+    epochs=30,
+    batch_size=32,
+    lr=1e-3,
+    checkpoint_tag="final",
+    seed=42,
+    fast_eval=True,
+    force_retrain=False,
+):
+    """
+    Loads a cached CAS classifier from experiments/classifiers/<exp_name>/ if it
+    already exists; otherwise generates synthetic samples from the generator
+    experiment folder, trains the CAS CNN classifier, and saves it to disk.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # Allow passing a saved classifier folder directly
+    direct_path = Path(exp_name_or_path)
+    if (
+        not force_retrain
+        and (direct_path / "cas_classifier.pt").exists()
+        and (direct_path / "cas_metadata.json").exists()
+    ):
+        clf_dir = direct_path
+        exp_dir = None
+    else:
+        exp_dir = _resolve_experiment_dir(exp_name_or_path)
+        clf_dir = Path(classifiers_dir) / exp_dir.name
+
+    model_path = clf_dir / "cas_classifier.pt"
+    meta_path = clf_dir / "cas_metadata.json"
+
+    if not force_retrain and model_path.exists() and meta_path.exists():
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        classifier = CASClassifier(num_classes=len(meta["classes"])).to(device)
+        state_dict = torch.load(model_path, map_location=device, weights_only=True)
+        classifier.load_state_dict(state_dict)
+        classifier.eval()
+        print(f"[CAS] Loaded existing classifier from {clf_dir} (skipping training).")
+        return {
+            "classifier": classifier,
+            **meta,
+            "clf_dir": str(clf_dir),
+            "loaded_from_cache": True,
+        }
+
+    _set_seed(seed)
+    g_cfg = load_config(exp_dir / "generator_config.yaml")
+    model_cfg = g_cfg["model"]
+
+    if not model_cfg.get("conditional", False):
+        raise ValueError(
+            f"CAS requires a conditional generator (conditional=True), got False in {exp_dir}."
+        )
+
+    classes = sorted(g_cfg.get("dataset", {}).get("classes", [0, 1]))
+    if len(classes) < 2:
+        raise ValueError(f"CAS requires at least 2 classes, got {classes}.")
+
+    is_quantum = "num_layers" in model_cfg
+    if is_quantum:
+        backend_cfg = dict(g_cfg.get("backend") or {})
+        if fast_eval and backend_cfg.get("type", "statevector") == "statevector":
+            backend_cfg["type"] = "torch_statevector"
+        estimator = build_estimator_from_config(backend_cfg)
+        generator = create_quantum_generator(**model_cfg, estimator=estimator)
+    else:
+        generator = create_classical_generator(**model_cfg)
+
+    ckpt_path = exp_dir / "checkpoints" / f"generator_{checkpoint_tag}.pt"
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+
+    state_dict = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    generator.load_state_dict(state_dict)
+
+    gen_device = (
+        device
+        if (not is_quantum or getattr(generator, "supports_gpu", False))
+        else torch.device("cpu")
+    )
+    generator = generator.to(gen_device)
+    generator.eval()
+
+    latent_dim = model_cfg["latent_dim"]
+    fake_imgs_list = []
+    fake_labels_list = []
+
+    with torch.no_grad():
+        for cls_idx, cls_val in enumerate(classes):
+            z = torch.randn(num_samples_per_class, latent_dim, device=gen_device)
+            lbls = torch.full(
+                (num_samples_per_class,), cls_val, dtype=torch.long, device=gen_device
+            )
+            imgs = generator(z, labels=lbls).cpu()
+            fake_imgs_list.append(imgs)
+            fake_labels_list.append(
+                torch.full((num_samples_per_class,), cls_idx, dtype=torch.long)
+            )
+
+    x_fake = torch.cat(fake_imgs_list, dim=0)
+    y_fake = torch.cat(fake_labels_list, dim=0)
+    train_loader = DataLoader(TensorDataset(x_fake, y_fake), batch_size=batch_size, shuffle=True)
+
+    classifier = CASClassifier(num_classes=len(classes)).to(device)
+    optimizer = torch.optim.Adam(classifier.parameters(), lr=lr)
+    criterion = nn.CrossEntropyLoss()
+
+    classifier.train()
+    for _ in range(epochs):
+        for xb, yb in train_loader:
+            xb, yb = xb.to(device), yb.to(device)
+            optimizer.zero_grad()
+            loss = criterion(classifier(xb), yb)
+            loss.backward()
+            optimizer.step()
+
+    classifier.eval()
+    with torch.no_grad():
+        train_preds = classifier(x_fake.to(device)).argmax(dim=1).cpu()
+        train_acc = float((train_preds == y_fake).float().mean().item())
+
+    meta = {
+        "experiment": exp_dir.name,
+        "exp_dir": str(exp_dir),
+        "model_type": "quantum" if is_quantum else "classical",
+        "classes": [int(c) for c in classes],
+        "train_acc": train_acc,
+        "num_samples_per_class": int(num_samples_per_class),
+        "epochs": int(epochs),
+        "checkpoint_tag": checkpoint_tag,
+        "seed": int(seed),
+    }
+
+    clf_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(classifier.state_dict(), model_path)
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+
+    print(
+        f"[CAS] Trained and saved classifier to {clf_dir} "
+        f"(synthetic train acc: {train_acc * 100:.2f}%)."
+    )
+
+    return {
+        "classifier": classifier,
+        **meta,
+        "clf_dir": str(clf_dir),
+        "loaded_from_cache": False,
+    }
+
+
+def train_cas_classifiers(
+    exp_names,
+    classifiers_dir="experiments/classifiers",
+    num_samples_per_class=200,
+    epochs=30,
+    batch_size=32,
+    lr=1e-3,
+    checkpoint_tag="final",
+    seed=42,
+    fast_eval=True,
+    force_retrain=False,
+):
+    """Trains (or loads cached) CAS classifiers for a list of experiment folders."""
+    return [
+        train_cas_classifier(
+            exp_name_or_path=exp,
+            classifiers_dir=classifiers_dir,
+            num_samples_per_class=num_samples_per_class,
+            epochs=epochs,
+            batch_size=batch_size,
+            lr=lr,
+            checkpoint_tag=checkpoint_tag,
+            seed=seed,
+            fast_eval=fast_eval,
+            force_retrain=force_retrain,
+        )
+        for exp in exp_names
+    ]
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train Classical or Quantum Patch-GAN")
     parser.add_argument("--mode", choices=["classical", "quantum"], required=True)

@@ -73,6 +73,7 @@ class QuantumPatchGenerator(nn.Module):
 
         if estimator is None:
             estimator = StatevectorEstimator()
+        self._estimator = estimator
 
         if self.conditional:
             self.class_embedding = nn.Embedding(self.num_classes, self.class_embed_dim)
@@ -237,7 +238,90 @@ class QuantumPatchGenerator(nn.Module):
         )
         grid_r, grid_c = torch.meshgrid(row_coords, col_coords, indexing="ij")
         return torch.stack([grid_r.reshape(-1), grid_c.reshape(-1)], dim=1)
+    
+    def _forward_batched_no_grad(self, z, labels=None):
+        """
+        Evaluates all batch_size * num_patches circuits in a single batched
+        Estimator.run() call when autograd is disabled (used by SPSA and eval).
+        """
+        batch_size = z.size(0)
 
+        if self.conditional:
+            if labels is None:
+                raise ValueError("Class labels must be provided when conditional=True.")
+            class_emb = self.class_embedding(labels.long())
+            base_input = torch.cat([z, class_emb], dim=1)
+        else:
+            base_input = z
+
+        if self.weight_sharing:
+            scaled_input = (
+                base_input * self.input_scale
+                if self.learnable_input_scale
+                else base_input
+            )
+            expanded_input = scaled_input.unsqueeze(1).expand(-1, self.num_patches, -1)
+            expanded_coords = self.patch_coords.unsqueeze(0).expand(batch_size, -1, -1)
+            inputs_flat = (
+                torch.cat([expanded_input, expanded_coords], dim=-1)
+                .reshape(batch_size * self.num_patches, -1)
+                .detach()
+                .cpu()
+                .numpy()
+            )
+            weights_flat = (
+                self.shared_sub_generator.weight.unsqueeze(0)
+                .expand(batch_size * self.num_patches, -1)
+                .detach()
+                .cpu()
+                .numpy()
+            )
+            qnn = self.shared_sub_generator.neural_network
+        else:
+            inputs_patches = base_input.unsqueeze(1).expand(-1, self.num_patches, -1)
+            if self.learnable_input_scale:
+                inputs_patches = inputs_patches * self.input_scale.unsqueeze(0)
+            inputs_flat = (
+                inputs_patches.reshape(batch_size * self.num_patches, -1)
+                .detach()
+                .cpu()
+                .numpy()
+            )
+            patch_weights = torch.stack(
+                [sg.weight for sg in self.sub_generators], dim=0
+            )
+            weights_flat = (
+                patch_weights.unsqueeze(0)
+                .expand(batch_size, -1, -1)
+                .reshape(batch_size * self.num_patches, -1)
+                .detach()
+                .cpu()
+                .numpy()
+            )
+            qnn = self.sub_generators[0].neural_network
+
+        params_all = np.concatenate([inputs_flat, weights_flat], axis=1)
+        param_order = list(qnn.input_params) + list(qnn.weight_params)
+        active_params = set(qnn.circuit.parameters)
+        param_dict = {
+            p: params_all[:, i]
+            for i, p in enumerate(param_order)
+            if p in active_params
+        }
+        obs_col = [[obs] for obs in qnn.observables]
+        run_kwargs = (
+            {"precision": float(self.default_precision)}
+            if (self.default_precision is not None and self.default_precision > 0.0)
+            else {}
+        )
+
+        job = self._estimator.run([(qnn.circuit, obs_col, param_dict)], **run_kwargs)
+        evs = np.asarray(job.result()[0].data.evs, dtype=np.float32)  # (4, B * P)
+        z_exp = torch.from_numpy(evs.T.copy()).to(device=z.device, dtype=z.dtype)
+        patches = z_exp.view(batch_size, self.num_patches, self.patch_size, self.patch_size)
+        images = reassemble_patches(patches, grid_shape=self.grid_shape)
+        return images.unsqueeze(1)
+    
     def forward(self, z, labels=None):
         """
         Generates a batch of 8x8 grayscale images from latent noise z.
@@ -255,7 +339,8 @@ class QuantumPatchGenerator(nn.Module):
             Generated images of shape (batch_size, 1, 8, 8) in [-1, 1].
         """
         batch_size = z.size(0)
-
+        if not torch.is_grad_enabled():
+            return self._forward_batched_no_grad(z, labels=labels)
         if self.conditional:
             if labels is None:
                 raise ValueError("Class labels must be provided when conditional=True.")
@@ -572,14 +657,17 @@ class TorchQuantumPatchGenerator(nn.Module):
         return images.unsqueeze(1)
 
 
-def build_estimator_from_config(backend_cfg):
-    """Creates a Qiskit Estimator primitive (or torch_statevector tag) from YAML config."""
+def build_backend_from_config(backend_cfg):
+    """
+    Creates (estimator, pass_manager) from a YAML 'backend' section.
+    Supports 'torch_statevector', 'statevector', 'aer_noisy', and 'fake_backend'.
+    """
     if not backend_cfg or backend_cfg.get("type", "statevector") == "statevector":
-        return StatevectorEstimator()
+        return StatevectorEstimator(), None
 
     backend_type = backend_cfg["type"]
     if backend_type == "torch_statevector":
-        return "torch_statevector"
+        return "torch_statevector", None
 
     if backend_type == "aer_noisy":
         from qiskit_aer.noise import NoiseModel, ReadoutError, depolarizing_error
@@ -601,11 +689,38 @@ def build_estimator_from_config(backend_cfg):
         options = {"backend_options": {"noise_model": noise_model}}
         shots = backend_cfg.get("shots")
         if shots is not None:
-            options["default_precision"] = 1.0 / np.sqrt(shots)
+            options["default_precision"] = float(1.0 / np.sqrt(shots))
 
-        return AerEstimator(options=options)
+        return AerEstimator(options=options), None
+
+    if backend_type == "fake_backend":
+        import qiskit_ibm_runtime.fake_provider as fake_provider
+        from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+        from qiskit_aer import AerSimulator
+        from qiskit_aer.primitives import EstimatorV2 as AerEstimator
+
+        backend_name = backend_cfg.get("name", "FakeManilaV2")
+        if not hasattr(fake_provider, backend_name):
+            raise ValueError(f"Unknown IBM fake backend '{backend_name}'.")
+
+        fake_backend = getattr(fake_provider, backend_name)()
+        sim = AerSimulator.from_backend(fake_backend)
+        pass_manager = generate_preset_pass_manager(optimization_level=1, backend=sim)
+        estimator = AerEstimator.from_backend(sim)
+
+        shots = backend_cfg.get("shots")
+        if shots is not None:
+            estimator.options.default_precision = float(1.0 / np.sqrt(shots))
+
+        return estimator, pass_manager
 
     raise ValueError(f"Unsupported backend type '{backend_type}'.")
+
+
+def build_estimator_from_config(backend_cfg):
+    """Backward-compatible wrapper returning only the Estimator primitive."""
+    estimator, _ = build_backend_from_config(backend_cfg)
+    return estimator
 
 
 def create_quantum_generator(

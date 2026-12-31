@@ -1,0 +1,41 @@
+experiment_name: qgan_L4_grid_cond_noise_2pct
+dataset:
+  classes:
+  - 0
+  - 1
+  normalize: true
+model:
+  learnable_input_scale: true
+  latent_dim: 4
+  patch_size: 2
+  grid_shape:
+  - 4
+  - 4
+  num_layers: 4
+  entanglement: 2d_grid
+  entangling_gate: cx
+  weight_sharing: false
+  conditional: true
+  num_classes: 2
+  class_embed_dim: 4
+  default_precision: 0.0
+backend:
+  type: aer_noisy
+  name: FakeManilaV2
+  shots: 256
+  noise:
+    two_qubit_depolarizing: 0.02
+    readout_error: 0.02
+optimizer:
+  type: spsa
+  lr: 0.15
+  spsa_c: 0.1
+  spsa_A: 10.0
+training:
+  epochs: 50
+  batch_size: 64
+  seed: 42
+  discriminator_config: config/discriminator_cond.yaml
+  save_every: 10
+  diversity_weight: 3.0
+  diversity_target: 0.15

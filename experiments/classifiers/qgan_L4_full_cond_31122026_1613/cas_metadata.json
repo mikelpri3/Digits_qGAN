@@ -1,0 +1,14 @@
+{
+  "experiment": "qgan_L4_full_cond_31122026_1613",
+  "exp_dir": "experiments/generators/quantum/qgan_L4_full_cond_31122026_1613",
+  "model_type": "quantum",
+  "classes": [
+    0,
+    1
+  ],
+  "train_acc": 1.0,
+  "num_samples_per_class": 200,
+  "epochs": 30,
+  "checkpoint_tag": "final",
+  "seed": 42
+}

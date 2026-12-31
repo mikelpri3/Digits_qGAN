@@ -1,4 +1,4 @@
-experiment_name: "qgan_L2_grid_cond"
+experiment_name: "qgan_L4_grid_cond"
 
 dataset:
   classes: [0, 1]
@@ -9,7 +9,7 @@ model:
   latent_dim: 4
   patch_size: 2
   grid_shape: [4, 4]
-  num_layers: 2
+  num_layers: 4
   entanglement: "2d_grid"   # Options: "none", "2d_grid", "ring", "full"
   entangling_gate: "cx"     # "cx" or "cz"
   weight_sharing: false
